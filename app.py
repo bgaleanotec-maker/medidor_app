@@ -9,16 +9,25 @@ from flask import Flask, render_template, request, Response, stream_with_context
 import io
 import csv
 
+# Cargar variables de entorno si existen (para desarrollo local)
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 app = Flask(__name__)
 
 # --- CONFIGURACIÓN DE GOOGLE ---
-# Nota: Si compartes este código, borra esta línea por seguridad.
-GOOGLE_API_KEY = "AIzaSyA7W-EXpiFDh5wKC4J7YZ8Y06GkTiXYMkg"
+GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 
-try:
-    genai.configure(api_key=GOOGLE_API_KEY)
-except Exception as e:
-    print(f"Error configurando API Key: {e}")
+if not GOOGLE_API_KEY:
+    print("⚠️ ADVERTENCIA: No se encontró la variable de entorno GOOGLE_API_KEY.")
+else:
+    try:
+        genai.configure(api_key=GOOGLE_API_KEY)
+    except Exception as e:
+        print(f"Error configurando API Key: {e}")
 
 # Configuración del Modelo Gemini 1.5 Flash
 generation_config = {
@@ -26,27 +35,40 @@ generation_config = {
     "response_mime_type": "application/json",
 }
 
-model = genai.GenerativeModel(
-    "gemini-1.5-flash",
-    generation_config=generation_config,
-    system_instruction="""Eres un experto en lectura de medidores de servicios públicos. 
-    Tu misión es analizar la imagen y extraer los datos técnicos con precisión.
-    Debes devolver un JSON con estos campos:
-    - es_medidor: (true/false) ¿Es una foto de un medidor?
-    - lectura: (string) Los números principales de la lectura. Si no es claro, pon 'ILEGIBLE'.
-    - tipo: (string) 'Analogo', 'Digital' o 'Desconocido'.
-    - marca: (string) Marca del medidor (ej. Schlumberger, Itron, etc) o 'N/A'.
-    - anomalia: (string) Si ves algo roto, manipulado o borroso, descríbelo brevemente."""
-)
+# Inicialización diferida del modelo
+model = None
+
+# Config por defecto antigua (fallback)
+DEFAULT_SCHEMA = [
+    {"name": "es_medidor", "label": "¿Es Medidor?", "desc": "¿Es una foto de un medidor? (Sí/No)"},
+    {"name": "lectura", "label": "Lectura", "desc": "Lectura del medidor"},
+    {"name": "tipo", "label": "Tipo", "desc": "Tipo de medidor"},
+    {"name": "anomalia", "label": "Observaciones", "desc": "Anomalías visibles"}
+]
+
+def get_model():
+    global model
+    if model is None and GOOGLE_API_KEY:
+        # Usamos el modelo más reciente recomendado
+        model = genai.GenerativeModel(
+            "gemini-2.5-flash",
+            generation_config=generation_config
+        )
+    
+    if not model:
+        # This block was added by the user's instruction, but its body is missing.
+        # Assuming it's meant to be an additional check or a placeholder for future logic.
+        # For now, it will just pass to maintain syntactical correctness.
+        pass 
+    return model
 
 # --- CONFIGURACIÓN DE CONCURRENCIA ---
-# Ajusta este valor según tu cuota de API (Paid Tier puede manejar más, Free Tier ~2-15 RPM)
-# Para "1 millón de registros", necesitas una cuota alta. 
-# Si usas Free Tier, pon esto en 2 o 3 y añade retardos.
-# Si tienes Paid Tier, puedes subirlo a 50-100.
-MAX_CONCURRENCY = 5 
+try:
+    MAX_CONCURRENCY = int(os.environ.get("MAX_CONCURRENCY", 5))
+except ValueError:
+    MAX_CONCURRENCY = 5
 
-async def process_single_row(session, row, col_url, semaphore):
+async def process_single_row(session, row, col_url, semaphore, schema_list):
     """Procesa una sola fila: descarga imagen -> analiza con Gemini -> devuelve resultado"""
     async with semaphore:
         raw_url = str(row.get(col_url, '')).strip()
@@ -58,149 +80,190 @@ async def process_single_row(session, row, col_url, semaphore):
         else:
             url = raw_url
 
-        resultado_base = {
+        # Inicializar resultado con ID, URL, Estado y campos vacíos del esquema
+        resultado = {
             'ID Orden': orden,
             'URL': url,
-            'Estado': 'Pendiente',
-            '¿Es Medidor?': 'N/A',
-            'Lectura IA': 'N/A',
-            'Tipo': 'N/A',
-            'Marca': 'N/A',
-            'Observaciones': ''
+            'Estado': 'Pendiente'
         }
+        for field in schema_list:
+            resultado[field['label']] = 'N/A' # Inicializar columnas dinámicas
 
         if len(url) < 10:
-            resultado_base['Estado'] = "URL Inválida"
-            return resultado_base
+            resultado['Estado'] = "URL Inválida"
+            return resultado
+
+        # Obtener modelo global
+        local_model = get_model()
+        if not local_model:
+            resultado['Estado'] = "Error: API Key no configurada"
+            return resultado
 
         try:
             # 2. Descargar imagen (Async)
-            async with session.get(url, timeout=20, ssl=False) as resp:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with session.get(url, timeout=timeout, ssl=False) as resp:
                 if resp.status == 200:
                     image_bytes = await resp.read()
                     
-                    # 3. Preguntar a Gemini (Async)
+                    # 3. Construir Prompt Dinámico
+                    # Construimos un texto que le dice a la IA qué campos extraer basándonos en el esquema
+                    prompt_text = "Analiza la imagen y extrae la siguiente información en formato JSON estricto. Usa exactamente estas claves:\n"
+                    for field in schema_list:
+                        safe_key = field.get('label', field.get('name')) # Usamos el label como clave del JSON para mapeo directo
+                        instruccion = field.get('desc', 'Extraer valor')
+                        prompt_text += f"- '{safe_key}': {instruccion}\n"
+                    
                     try:
-                        # Nota: generate_content_async es la clave para no bloquear
-                        response = await model.generate_content_async([
-                            "Analiza esta imagen y extrae la lectura del medidor.",
-                            {"mime_type": "image/jpeg", "data": image_bytes}
-                        ])
-                        
-                        datos = json.loads(response.text)
-                        
-                        resultado_base.update({
-                            'Estado': 'OK',
-                            '¿Es Medidor?': datos.get('es_medidor'),
-                            'Lectura IA': datos.get('lectura'),
-                            'Tipo': datos.get('tipo'),
-                            'Marca': datos.get('marca'),
-                            'Observaciones': datos.get('anomalia')
-                        })
-                        
+                        # Retry logic
+                        retries = 2
+                        response = None
+                        for attempt in range(retries + 1):
+                            try:
+                                prompt_parts = [
+                                    prompt_text, 
+                                    {"mime_type": "image/jpeg", "data": image_bytes}
+                                ]
+                                response = await local_model.generate_content_async(prompt_parts)
+                                break
+                            except Exception as e:
+                                if attempt == retries: raise e
+                                await asyncio.sleep(1)
+
+                        if response and response.text:
+                            text_resp = response.text
+                            # Limpieza básica por si el modelo envuelve en ```json ... ```
+                            if "```json" in text_resp:
+                                text_resp = text_resp.replace("```json", "").replace("```", "")
+                            
+                            try:
+                                datos = json.loads(text_resp)
+                                
+                                # Mapear respuesta al resultado
+                                resultado['Estado'] = 'OK'
+                                for field in schema_list:
+                                    key = field.get('label', field.get('name'))
+                                    # Buscamos la key en el JSON de respuesta. 
+                                    # Intentamos ser flexibles (exact match o lowercase)
+                                    val = datos.get(key)
+                                    if val is None:
+                                        # Fallback search case insensitive
+                                        for k_json, v_json in datos.items():
+                                            if k_json.lower() == key.lower():
+                                                val = v_json
+                                                break
+                                    
+                                    resultado[key] = val if val is not None else 'No encontrado'
+                                    
+                            except json.JSONDecodeError:
+                                resultado['Estado'] = "Error JSON Gemini"
+                        else:
+                             resultado['Estado'] = "Respuesta vacía"
+
                     except Exception as e:
-                        resultado_base['Estado'] = f"Error Gemini: {str(e)}"
+                        # Fallback for 404/Model errors -> Try pro model or report specific error
+                        err_msg = str(e)
+                        if "404" in err_msg and "models/" in err_msg:
+                            resultado['Estado'] = "Error Modelo (404): Verifica modelo en app.py"
+                        else:
+                            resultado['Estado'] = f"Error Gemini: {err_msg}"
                 else:
-                    resultado_base['Estado'] = f"Error Web {resp.status}"
+                    resultado['Estado'] = f"Error Web {resp.status}"
                     
         except Exception as e:
-            resultado_base['Estado'] = f"Error Conexión: {str(e)}"
+            resultado['Estado'] = f"Error Conexión: {str(e)}"
             
-        return resultado_base
+        return resultado
 
 @app.route('/', methods=['GET', 'POST'])
 def index():
     if request.method == 'POST':
         if 'file' not in request.files: return 'Falta el archivo'
         file = request.files['file']
+        
+        # 1. Leer Esquema Dinámico del Formulario
+        custom_schema_json = request.form.get('custom_schema')
+        schema_list = DEFAULT_SCHEMA
+        
+        if custom_schema_json:
+            try:
+                schema_list = json.loads(custom_schema_json)
+                # Validar estructura básica
+                if not isinstance(schema_list, list): raise ValueError("Format error")
+            except Exception as e:
+                print(f"Error parsing schema: {e}")
+                schema_list = DEFAULT_SCHEMA
+
         if file.filename == '': return 'Nombre vacío'
 
         if file:
-            # Leer Excel en memoria (pandas es rápido para esto, incluso con 1M filas usa ~100MB RAM)
             try:
-                # Usamos engine='openpyxl' para .xlsx
+                # Leer Excel
                 df = pd.read_excel(file, engine='openpyxl')
-                col_url = 'url_image'
+                # Normalización de columnas
+                df.columns = [c.strip() for c in df.columns]
                 
-                if col_url not in df.columns:
-                    return f"Error: El Excel debe tener la columna '{col_url}'"
+                # Buscar url_image
+                col_url = None
+                for c in df.columns:
+                    if c.lower() == 'url_image':
+                        col_url = c
+                        break
                 
+                if not col_url:
+                     return f"Error: Falta columna 'url_image'. Columnas detectadas: {list(df.columns)}"
+
                 # Función generadora para Stream
                 def generate_csv():
-                    # Crear buffer en memoria para CSV
                     si = io.StringIO()
                     writer = csv.writer(si)
                     
-                    # Escribir cabecera
-                    headers = ['ID Orden', 'URL', 'Estado', '¿Es Medidor?', 'Lectura IA', 'Tipo', 'Marca', 'Observaciones']
+                    # 2. Cabeceras Dinámicas
+                    # Fijas + Las definidas en el esquema
+                    dynamic_headers = [f['label'] for f in schema_list]
+                    headers = ['ID Orden', 'URL', 'Estado'] + dynamic_headers
+                    
+                    # Escribir BOM para que Excel abra UTF-8 correctamente
+                    si.write('\ufeff')
                     writer.writerow(headers)
                     yield si.getvalue()
-                    si.seek(0)
-                    si.truncate(0)
+                    si.seek(0); si.truncate(0)
 
-                    # Bucle de eventos Asyncio
                     async def run_processing():
                         semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
-                        async with aiohttp.ClientSession() as session:
-                            # Procesamos en lotes o uno por uno, pero yielded inmediatamente
-                            tasks = []
-                            # Iterrows es lento, convertimos a dictrecords para velocidad
+                        connector = aiohttp.TCPConnector(limit=100)
+                        async with aiohttp.ClientSession(connector=connector) as session:
                             records = df.to_dict('records')
+                            tasks = []
                             
-                            # Opción ideal para stream: usar as_completed
-                            pending = []
                             for row in records:
-                                task = asyncio.create_task(process_single_row(session, row, col_url, semaphore))
-                                pending.append(task)
-                                
-                                # Para no saturar memoria con 1 millon de tareas, limitamos las pendientes
-                                if len(pending) >= MAX_CONCURRENCY * 2: 
-                                    # Esperamos a que termine al menos una (o un lote)
-                                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                                    pending = list(pending) # cast back to list
-                                    
-                                    for t in done:
-                                        result = await t
-                                        writer.writerow([
-                                            result['ID Orden'], result['URL'], result['Estado'],
-                                            result['¿Es Medidor?'], result['Lectura IA'], 
-                                            result['Tipo'], result['Marca'], result['Observaciones']
-                                        ])
-                                        yield si.getvalue()
-                                        si.seek(0)
-                                        si.truncate(0)
+                                tasks.append(asyncio.create_task(
+                                    process_single_row(session, row, col_url, semaphore, schema_list)
+                                ))
                             
-                            # Procesar restantes
-                            if pending:
-                                done, _ = await asyncio.wait(pending, return_when=asyncio.ALL_COMPLETED)
-                                for t in done:
-                                    result = await t
-                                    writer.writerow([
-                                        result['ID Orden'], result['URL'], result['Estado'],
-                                        result['¿Es Medidor?'], result['Lectura IA'], 
-                                        result['Tipo'], result['Marca'], result['Observaciones']
-                                    ])
-                                    yield si.getvalue()
-                                    si.seek(0)
-                                    si.truncate(0)
+                            for task in asyncio.as_completed(tasks):
+                                result = await task
+                                
+                                # Construir fila de salida dinámica
+                                output_row = [
+                                    result.get('ID Orden', ''), 
+                                    result.get('URL', ''), 
+                                    result.get('Estado', '')
+                                ]
+                                # Agregar valores dinámicos en orden
+                                for field in schema_list:
+                                    key = field['label']
+                                    output_row.append(result.get(key, ''))
+                                    
+                                writer.writerow(output_row)
+                                yield si.getvalue()
+                                si.seek(0); si.truncate(0)
 
-                    # Ejecutar el loop Async dentro del generador síncrono
-                    # Flask necesita un generador síncrono, así que iteramos sobre el async generator
-                    # Pero await dentro de yield no funciona directo en Flask normal sin Quart
-                    # HACK: Usamos asyncio.run() no funciona si ya hay loop.
-                    # HACK MEJORADO: iterar sobre los futures completados.
-
-                    # Simplificación para Flask estándar (sin Quart):
-                    # Usamos un loop nuevo en cada request (no ideal para prod high-scale, pero funciona aquí)
+                    # Loop Flask
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
-                    
-                    # Ejecutamos el generador asíncrono
-                    async_gen = run_processing()
-                    
-                    # Iterar manualmente el generador asíncrono
                     try:
-                        iter_gen = async_gen.__aiter__()
+                        iter_gen = run_processing().__aiter__()
                         while True:
                             try:
                                 chunk = loop.run_until_complete(iter_gen.__anext__())
@@ -210,18 +273,22 @@ def index():
                     finally:
                         loop.close()
 
-                # Retornar respuesta Streaming
                 return Response(
                     stream_with_context(generate_csv()),
                     mimetype="text/csv",
-                    headers={"Content-Disposition": f"attachment; filename=Reporte_Gemini_{int(time.time())}.csv"}
+                    headers={"Content-Disposition": f"attachment; filename=salida_visionAI_{int(time.time())}.csv"}
                 )
 
             except Exception as e:
+                import traceback
+                traceback.print_exc()
                 return f"🔥 Error crítico: {str(e)}"
 
     return render_template('index.html')
 
 if __name__ == '__main__':
-    print(f"🚀 Servidor GEMINI Optimizada (Async) iniciado en http://127.0.0.1:5000")
+    print(f"🚀 Servidor GEMINI Optimizada (Async) iniciado")
+    print(f"   - MAX_CONCURRENCY: {MAX_CONCURRENCY}")
+    if not GOOGLE_API_KEY:
+        print("   - ⚠️  Falta GOOGLE_API_KEY")
     app.run(debug=True, port=5000)

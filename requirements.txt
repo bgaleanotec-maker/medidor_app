@@ -4,3 +4,5 @@ openpyxl
 requests
 aiohttp
 google-generativeai
+gunicorn
+python-dotenv
